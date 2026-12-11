@@ -1,20 +1,25 @@
 -- nr-tracker.lua -- radar target tracker: 9-state EKF + fixed-lag smoother
 --
--- Fuses contacts from eight fixed radars (via one nr-radar-fe.lua each) into
--- a single track, and publishes a smoothed, delay-compensated position /
--- velocity / acceleration solution for the datalink.
+-- Fuses contacts from sixteen fixed radars, stacked as eight A/B pairs with
+-- one nr-radar-fe.lua per pair, into a single track, and publishes a
+-- smoothed, delay-compensated position / velocity / acceleration solution
+-- for the datalink.
 --
 -- Architecture, per tick:
---   1. Per-radar contacts are associated to the track and batched into short
+--   1. Per-front-end contacts are associated to the track and batched into short
 --      BURSTS in a range/azimuth/elevation frame anchored at the burst's
 --      first sample. A robust midhull (median-anchored trimmed midrange)
 --      condenses each burst before it enters the filter, which suppresses the
 --      radar's uniform quantisation noise far better than averaging.
 --   2. A 9-state EKF (position/velocity/acceleration per axis) runs on the
---      condensed polar measurements. Process noise follows a Singer model:
---      acceleration decays with time constant SG_TAU and the injected noise
---      level adapts between Q_MIN and Q_MAX on normalised innovation (NIS),
---      so the filter is stiff on straight targets and compliant in turns.
+--      condensed polar measurements, each back-dated to its sample time
+--      through the chained Jacobian. Process noise is a jerk-driven block
+--      scaled by a level that adapts between Q_MIN and Q_MAX on normalised
+--      innovation (NIS): it opens at once when NIS exceeds NIS_TRIG and
+--      decays over ~1/Q_DN = 50 ticks, so the filter is stiff on straight
+--      targets and compliant in turns. While that level is raised the
+--      transition switches to Singer acceleration decay (time constant
+--      SG_TAU); otherwise it is plain constant acceleration.
 --   3. A fixed-lag RTS smoother re-runs the last L_SMOOTH ticks (L_MANV while
 --      manoeuvring) so the published state benefits from hindsight.
 --   4. The output is propagated forward by the smoother lag plus the known
@@ -23,13 +28,16 @@
 --   5. A coordinated-turn detector estimates turn rate from the velocity
 --      history and publishes the implied centripetal acceleration.
 --
--- NUMBER INPUTS: 1..24 contact x/y/z per radar (3 each), 25-27 mount position
+-- NUMBER INPUTS: 1..24 contact x/y/z per front end (3 each; 0,0,0 = no
+-- contact), 25-27 mount position
 -- in raw physics-sensor order (x east / y up / z north, remapped in-script),
 -- 28-30 coprocessor seed position.
--- BOOL INPUTS: 1..8 contact valid per radar, 9..16 fresh-sample flags,
--- 17 lock active.
+-- BOOL INPUTS: 9..16 fresh-sample flags, 17 lock active, 18..25 pair flags
+-- (both radars of the pair contributed). Bools 1..8 (contact valid) serve
+-- the coprocessor only: here validity is taken from nonzero XYZ, which
+-- arrives one tick earlier than the bools.
 -- NUMBER OUTPUTS: 1-3 position, 4-6 velocity (m/s), 7-9 acceleration,
--- 10 worst per-radar bias (radar-sign diagnostic), 11 contributing radar
+-- 10 worst per-radar bias (radar-sign diagnostic), 11 contributing front-end
 -- count, 12-17 velocity/position mirror for the display bus.
 
 getN = input.getNumber
@@ -273,7 +281,9 @@ function ekfUpdate(zr, za, ze, ox, oy, oz, nAge, nMid)
     -- angular 0.001 turns, hence the /3 (variance of a uniform half-width).
     -- 6/((n+1)(n+2)) is the variance reduction of the midhull of n samples,
     -- and age inflates the noise since the target moved under the burst.
-    rInfl = (6 / ((nMid + 1) * (nMid + 2))) * (1 + AGE_K * nAge)
+    -- A paired look (pairK = 0.5) is the average of two radars: half the
+    -- variance.
+    rInfl = (6 / ((nMid + 1) * (nMid + 2))) * (1 + AGE_K * nAge) * (1 - pairK)
     cel = absf(cosine(ze)); if cel < 0.1 then cel = 0.1 end
     Rr = ((0.01 * zr) ^ 2 / 3) * rInfl
     Rz = ((0.001 * TAU) ^ 2 / 3) * rInfl
@@ -405,7 +415,10 @@ function flushBurst(b)
     eR, kR = robustMid(bR[b], bn[b], 0.01 * bR[b][1])
     eA, kA = robustMid(bA[b], bn[b], hA / ce)
     eE, kE = robustMid(bE[b], bn[b], hA)
-    ekfUpdate(eR, baz0[b] + eA, eE, bOX[b], bOY[b], bOZ[b], bn[b], minf(kR, kA, kE))
+    -- pair flag: the look averages A now with B one tick ago, so it is half
+    -- a tick older; read at flush because the bool lands a tick after its XYZ
+    pairK = getB(NRAD * 2 + 1 + b) and 0.5 or 0
+    ekfUpdate(eR, baz0[b] + eA, eE, bOX[b], bOY[b], bOZ[b], bn[b] + pairK, minf(kR, kA, kE))
     bn[b] = 0
 end
 
@@ -420,10 +433,12 @@ function onTick()
 
     for b = 1, NRAD do
         rfresh[b] = getB(NRAD + b)
-        if getB(b) then
-            cb = (b - 1) * 3
+        cb = (b - 1) * 3
+        lookX, lookY, lookZ = getN(cb + 1), getN(cb + 2), getN(cb + 3)
+        -- the front end blanks XYZ to 0,0,0 with no contact
+        if lookX ~= 0 or lookY ~= 0 or lookZ ~= 0 then
             cn = cn + 1
-            cx[cn], cy[cn], cz[cn], crad[cn] = getN(cb + 1), getN(cb + 2), getN(cb + 3), b
+            cx[cn], cy[cn], cz[cn], crad[cn] = lookX, lookY, lookZ, b
         end
     end
 

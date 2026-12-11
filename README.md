@@ -14,7 +14,7 @@ second, and one tick of delay per logic block hop.
 
 ```
 GROUND RIG                                    MISSILE
-8x radar ─ nr-radar-fe (x8)                   seeker radar 1 ─ seeker-slot-filter
+16x radar ─ nr-radar-fe (x8, one per pair)    seeker radar 1 ─ seeker-slot-filter
               │ world contacts                seeker radar 2 ─ seeker-slot-filter
               v                                       │ range/bearing
         nr-tracker-coproc ── track table,             v
@@ -31,9 +31,13 @@ nr-tracker-display ── touchscreen HUD
 ## The tracker (`src/tracker/`)
 
 The in-game radar reports polar contacts with uniform noise: range error of
-1% of distance, bearing error of 0.001 turns. Eight fixed radars stare at the
-same sky with staggered scan phases (`nr-scan-stagger.lua`), each cleaned up
-and converted to world coordinates by its own front end (`nr-radar-fe.lua`).
+1% of distance, bearing error of 0.001 turns. Sixteen fixed radars stare at
+the same sky, stacked as eight A/B pairs with B 1 m above A, with scan phases
+staggered across the pairs (`nr-scan-stagger.lua`). Each pair has its own
+front end (`nr-radar-fe.lua`) that converts both radars' contacts to world
+coordinates and averages the two when they agree within the game's noise
+(a 3-dof chi-square gate at the 0.1% point); otherwise radar A is forwarded
+alone, and B is never forwarded alone.
 
 `nr-tracker.lua` fuses them:
 
@@ -42,9 +46,12 @@ and converted to world coordinates by its own front end (`nr-radar-fe.lua`).
   averaging and comes with a known variance reduction that feeds straight into
   the measurement noise model.
 - A 9-state EKF (position, velocity, acceleration per axis) runs on the
-  condensed polar measurements. Process noise follows a Singer model whose
-  level adapts on normalised innovation, so the filter is stiff on straight
-  targets and compliant in turns.
+  condensed polar measurements, each back-dated to its sample time. Process
+  noise is a jerk-driven block scaled by a level that adapts on normalised
+  innovation: it opens at once on a large innovation and decays over about
+  50 ticks, so the filter is stiff on straight targets and compliant in
+  turns. While the level is raised the transition switches to Singer
+  acceleration decay. A paired look enters with half the variance.
 - A fixed-lag RTS smoother re-runs the recent past every tick, and the
   published solution is propagated forward over the smoother lag plus the
   measured composite-bus delay, so the datalink carries an estimate of the
@@ -71,7 +78,7 @@ Details that made it hit:
 
 - **Terminal seeker fusion.** The datalink's position error is roughly
   constant in metres, so the angle it subtends grows as 1/range; a bearing
-  sensor's error is constant in angle instead. Inside 200 m the two onboard
+  sensor's error is constant in angle instead. Inside 300 m the two onboard
   radars take over the aim point. A metric veto (transverse and vertical
   disagreement against a fresh datalink aim) rejects radar phantoms, and a
   reject signal back to the seeker filters bans the offending contact.
@@ -88,9 +95,10 @@ Details that made it hit:
   launcher.
 
 `seeker-slot-filter.lua` gives each onboard radar object-persistent tracking
-across the radar block's shuffling output slots. `prox-fuse.lua` detonates on
-sphere entry, swept-segment intersection, or predicted entry, independent of
-the flight computer. `gantry-control.lua` aims the launch rack and sequences
+across the radar block's shuffling output slots. `prox-fuse.lua` detonates at
+the predicted closest approach when the predicted miss is inside its radius,
+independent of the flight computer; a pass predicted wide does not fire.
+`gantry-control.lua` aims the launch rack and sequences
 fire pulses.
 
 ## Conventions
